@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 1 | Hire the Butler | 10 | ✅ Done |
 | 2 | Morning Report | 10 | ✅ Done |
-| 3 | Two Kitchens | 10 | 🔄 In progress |
+| 3 | Two Kitchens | 10 | ✅ Done |
 | 4 | Open the Shop | 20 | ⏳ |
 | 5 | Eid Rush | 15 | ⏳ |
 | 6 | The Night Watchman | 15 | ⏳ |
@@ -465,6 +465,51 @@ java -jar agent.jar -url http://192.168.56.10:8080/ -secret <agent-secret> -name
 | Pipeline `post { failure { ... } }` | Prints a final `KITCHEN ALERT: ... FAILED` banner naming the failed kitchen(s) |
 
 - **Parameters appear after the first run.** Jenkins only learns about `parameters { }` once it has read the Jenkinsfile, so build #1 runs with the defaults. After that, the job shows *Build with Parameters*.
+
+### 3.5 The Jenkins job and build #1 (`TARGET=both`)
+
+*New Item → `two-kitchens` → Pipeline → Pipeline script from SCM*: Git, `https://github.com/jubayerdevops/fuchka-express-devops.git`, branch `*/main`, Script Path `jenkins/Jenkinsfile.two-kitchens`.
+
+Build #1: **`Finished: SUCCESS`**, *"All selected kitchens are clean (TARGET=both)"*. The Windows kitchen found 138 running services and deleted **73 temp files older than 7 days (53.3 MB)**, skipping 1 file locked by a running program.
+
+![Build #1 console](screenshots/S3b-console-success.png)
+
+### 📸 S3: `TARGET=both`, the two kitchens in parallel, both green
+
+The *Stages* view shows **Kitchens (2)** splitting into **Linux Kitchen** and **Windows Kitchen**, running side by side. The Linux log: 5 old files deleted from `/tmp`, 2 logs rotated (`app.log.1.gz`, `error.log.1.gz`), running as `shopagent` on `jubayer-shop`.
+
+![S3](screenshots/S3-two-kitchens.png)
+
+**Windows Kitchen log:** disk usage of all drives, 138 running services, temp cleanup.
+
+![Windows kitchen](screenshots/S3c-windows-kitchen.png)
+
+**Post Actions:** the pipeline-level `post { success }` message.
+
+![Post actions](screenshots/S3d-post-actions.png)
+
+### 3.6 Failure test: which kitchen failed?
+
+*Build with Parameters* → `TARGET=both`, `SIMULATE_FAILURE=windows`:
+
+1. The Windows script prints *"SIMULATED FAILURE: the Windows kitchen caught fire on purpose!"* and exits with code 1.
+2. The stage-level `post { failure }` prints **`>>> WINDOWS KITCHEN FAILED on accounts-pc - see the Windows Kitchen log above <<<`**.
+3. Jenkins reports *"Failed in branch Windows Kitchen"*, while the Linux branch still finishes (parallel branches don't stop each other).
+4. The pipeline-level `post { failure }` prints the banner **`KITCHEN ALERT: WINDOWS kitchen (accounts-pc) FAILED`**, and the build ends with `Finished: FAILURE`.
+
+![Failure console](screenshots/S3e-failure-console.png)
+
+![Build #2 failed](screenshots/S3f-failed-build.png)
+
+### ✅ Mission 3 checklist
+
+| Requirement | Where |
+|---|---|
+| Parameterized pipeline, `TARGET = linux \| windows \| both` | `parameters { choice(...) }` |
+| Linux kitchen: clean old files in `/tmp`, rotate app logs, print a summary | `linux-kitchen.sh`, S3 |
+| Windows kitchen: disk usage, running services, clean the temp folder | `windows-kitchen.ps1`, S3c |
+| `both` → the two kitchens run in a parallel stage | `parallel { }`, S3 |
+| A failing script → `post { failure { ... } }` names the kitchen | build #2, S3e |
 
 ## Mission 4: Open the Shop 🏪
 _In progress_
