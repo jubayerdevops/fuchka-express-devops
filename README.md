@@ -8,7 +8,7 @@
 | # | Mission | Marks | Status |
 |---|---|---|---|
 | 1 | Hire the Butler | 10 | ✅ Done |
-| 2 | Morning Report | 10 | 🔄 In progress |
+| 2 | Morning Report | 10 | ✅ Done |
 | 3 | Two Kitchens | 10 | ⏳ |
 | 4 | Open the Shop | 20 | ⏳ |
 | 5 | Eid Rush | 15 | ⏳ |
@@ -299,7 +299,105 @@ exit code: 0
 - **Exit code 0:** a C is not an F, so the build will stay green.
 - The report files are owned by `shopagent`, which proves the script ran with the agent's permissions.
 
-_Next: the Jenkinsfile._
+### 2.5 The pipeline: [`jenkins/Jenkinsfile.morning-report`](jenkins/Jenkinsfile.morning-report)
+
+**Which file does what:**
+
+| File | Role |
+|---|---|
+| `scripts/linux/morning-report.sh` | **The worker:** checks the server, grades it, writes the HTML report |
+| `jenkins/Jenkinsfile.morning-report` | **The instructions for Jenkins:** run the worker on `shop`, every morning, then publish the report |
+| `.gitattributes` | **Helper:** keeps LF line endings so Windows doesn't break Linux files |
+
+| Jenkinsfile part | Meaning |
+|---|---|
+| `agent { label 'linux' }` | Run on a node labelled `linux`, which is `shop` |
+| `cron('H 8 * * *')` | Every day in the 8 o'clock hour. `H` = a fixed "hashed" minute picked from the job name, so jobs don't all start at 08:00 sharp |
+| `sh(..., returnStatus: true)` | Get the script's exit code instead of failing the build |
+| `rc == 2` → `unstable(...)` | Any F → build **UNSTABLE** (yellow) |
+| `rc` other than 0 → `error(...)` | The script crashed → build **FAILURE** (red) |
+| `post { always { ... } }` | Archive the report as an artifact and publish it with HTML Publisher, even when UNSTABLE |
+
+### 2.6 The Jenkins job
+
+**SCM** (Source Control Management) = Git/GitHub. The job only *points* to the Jenkinsfile in the repo:
+
+*New Item → `morning-report` → Pipeline*
+
+| Field | Value |
+|---|---|
+| Definition | Pipeline script from SCM |
+| SCM | Git, `https://github.com/jubayerdevops/fuchka-express-devops.git` (public, no credentials) |
+| Branch | `*/main` |
+| Script Path | `jenkins/Jenkinsfile.morning-report` |
+
+```
+git push ─► GitHub ◄─reads─ Jenkins job ─► runs the script on shop ─► 📄 report card in Jenkins
+```
+
+- **The cron trigger only exists after the first run.** Jenkins reads `triggers { cron(...) }` when it reads the Jenkinsfile. After build #1, *Configure → Triggers* shows "Build periodically: `H 8 * * *`".
+
+**Build #1: `Finished: SUCCESS`** (overall grade C, because the VM had only been up 37 minutes):
+
+![Console of build #1](screenshots/S2b-console-success.png)
+
+**The job page:** the report is archived as a build artifact (`index.html`, `style.css`), and HTML Publisher added the **Morning Report** link in the left menu:
+
+![Job page with artifacts](screenshots/S2c-job-page.png)
+
+### 📸 S2: The Morning Report grade card
+
+![S2](screenshots/S2-report-card.png)
+
+The raw data below the grades (`df -h`, top 5 processes, `docker ps -a`, `ss -tulpn`):
+
+![Report details](screenshots/S2d-report-details.png)
+
+**Spotted in the report:** ports **80** and **3000** are already listening on the VM. Mission 4's app must not collide with them. Check with `sudo ss -tlnp | grep -E ':(80|3000) '`.
+
+### 2.7 Test: an F marks the build UNSTABLE
+
+I overloaded the CPU on `shop` and ran the job again:
+
+```bash
+sudo apt install -y stress-ng
+stress-ng --cpu 4 --timeout 300s &     # all 4 cores at 100% for 5 minutes
+# wait ~1 minute (the load average climbs slowly), then Build Now
+```
+
+Result: CPU load **8.45 on 4 cores = 211% → F**, overall grade **F**, and **build #2 is UNSTABLE** (orange "!"). The report is still archived and published, because `post { always }` runs for every result.
+
+![Build #2 UNSTABLE](screenshots/S2e-unstable-build.png)
+
+![Report with an F](screenshots/S2f-report-with-F.png)
+
+**⚠️ Problem I hit:** with `--cpu 4` on a 4-core VM, **the whole VM froze**, because nothing was left for SSH, the desktop and Jenkins.
+
+| How to stop it | |
+|---|---|
+| `kill %1` | in the same terminal (job number 1 = the command started with `&`) |
+| `pkill stress-ng` | from any terminal (kill by name) |
+| wait | `--timeout 300s` stops it by itself |
+| VirtualBox → *Machine → Reset* | if nothing responds |
+
+**Safer ways to force an F next time:**
+```bash
+nice -n 19 stress-ng --cpu 4 --timeout 120s &   # lowest priority: VM stays responsive, load still rises
+fallocate -l 9G /tmp/fill.img                   # disk -> ~89% = F, instant, no CPU load
+rm /tmp/fill.img                                # always clean up!
+```
+
+**Real finding from the report:** the busiest process was `colord-sane` at 90% CPU, a desktop colour service stuck in a loop. Fix: `sudo systemctl restart colord`. This is exactly what a morning report is for.
+
+### ✅ Mission 2 checklist
+
+| Requirement | Where |
+|---|---|
+| Collect hostname, uptime, CPU load, memory (`free -m`), disk (`df -h`), top 5 processes, `docker ps`, open ports (`ss -tulpn`) on `shop` | `morning-report.sh`, `agent { label 'linux' }` |
+| HTML report card (HTML Publisher) grading each metric A/B/C/F | `publishHTML`, S2 |
+| Any F → build UNSTABLE | `unstable(...)` when the exit code is 2, build #2 |
+| Scheduled with `cron('H 8 * * *')` | `triggers { }` in the Jenkinsfile |
+| Report archived as a build artifact | `archiveArtifacts`, job page |
 
 ## Mission 3: Two Kitchens 🍳
 _In progress_
