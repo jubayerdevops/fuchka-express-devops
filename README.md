@@ -8,7 +8,7 @@
 | # | Mission | Marks | Status |
 |---|---|---|---|
 | 1 | Hire the Butler | 10 | ✅ Done |
-| 2 | Morning Report | 10 | ⏳ |
+| 2 | Morning Report | 10 | 🔄 In progress |
 | 3 | Two Kitchens | 10 | ⏳ |
 | 4 | Open the Shop | 20 | ⏳ |
 | 5 | Eid Rush | 15 | ⏳ |
@@ -55,6 +55,32 @@ scripts/windows/   PowerShell scripts
 zabbix/            docker-compose.yml + exported templates / dashboard
 screenshots/       S1 ... S10
 ```
+
+## 🧰 Git & GitHub Setup
+
+The repo lives on Windows and is pushed to GitHub. Jenkins reads the pipelines from GitHub ("Pipeline as Code").
+
+```powershell
+cd "...\Assignment\fuchka-express-devops"
+git init -b main                                    # new repo, main branch called "main"
+
+# Identity for THIS repo only (no --global): I use two GitHub accounts on one PC,
+# and GitHub links commits to an account by email
+git config user.name "Jubayer Hossen"
+git config user.email "<email of the jubayerdevops account>"
+
+git status                                          # secret check: read the list before every commit
+git add .
+git commit -m "Mission 1: ..."
+
+# Empty public repo created on GitHub first (no README/.gitignore, so the first push doesn't conflict)
+git remote add origin git@github-devops:jubayerdevops/fuchka-express-devops.git
+git push -u origin main                             # -u: later a plain "git push" is enough
+```
+
+- **`github-devops` is an SSH host alias** from `~/.ssh/config`. It tells SSH which key (that is, which GitHub account) to use for this repo.
+- **Git tracks files, not folders.** Empty folders like `app/` only appear on GitHub once they contain a file.
+- **`.gitignore`** keeps keys, `.env`, `secret-file`, tfstate and tfvars out of Git. A secret committed once stays in the **history** even after you delete the file.
 
 ---
 
@@ -183,7 +209,69 @@ java -jar agent.jar -url http://192.168.56.10:8080/ -secret <agent-secret> -name
 ---
 
 ## Mission 2: Morning Report 🌅
-_In progress_
+
+**Goal:** every morning, a pipeline on `shop` collects the server's health (hostname, uptime, CPU load, memory, disk, top 5 processes, `docker ps`, open ports), grades each metric **A / B / C / F**, publishes an HTML report card, archives it, and marks the build **UNSTABLE** if any metric gets an F.
+
+```
+cron('H 8 * * *') ─► pipeline on shop (label linux) ─► morning-report.sh
+                                                          │ collect → grade → report/index.html
+                                                          ▼
+                        HTML Publisher + archiveArtifacts │ any F → UNSTABLE
+```
+
+### 2.1 Docker on `shop`
+
+`docker ps` is one of the metrics, and Mission 4 deploys with Docker Compose.
+
+```bash
+docker --version                       # Docker 29.10.1 was already installed on the VM
+# if missing:
+# sudo apt install -y docker.io docker-compose-v2 && sudo systemctl enable --now docker
+
+sudo usermod -aG docker shopagent      # Jenkins jobs on shop run as shopagent
+sudo -u shopagent docker ps            # test AS shopagent -> no "permission denied"
+sudo -u shopagent ss -tulpn | head     # open ports (process names are only visible to root)
+```
+
+- **`-aG`** means *append* to the group. Plain `-G` would replace all of the user's groups.
+- **The `docker` group is effectively root access** (a container can mount `/`), so only trusted users go in it.
+- **Group changes apply at the next login.** The running agent must reconnect: Jenkins → Nodes → `shop` → *Disconnect* → *Launch agent*.
+- I noticed **port 80 is already listening** on the VM. Something to check before Mission 4: `sudo ss -tlnp | grep ':80 '`.
+
+### 2.2 HTML Publisher plugin
+
+*Manage Jenkins → Plugins → Available plugins →* **HTML Publisher** → Install. It adds a link on each build page that shows the HTML report inside Jenkins.
+
+### 2.3 The report script: [`scripts/linux/morning-report.sh`](scripts/linux/morning-report.sh)
+
+```bash
+bash scripts/linux/morning-report.sh <output_dir>    # writes <output_dir>/index.html + style.css
+# exit code 0 = no F grades, 2 = at least one F (Jenkins turns that into UNSTABLE)
+```
+
+**What it collects and how it grades:**
+
+| Metric | Source | A | B | C | F |
+|---|---|---|---|---|---|
+| Hostname | `hostname` | info only | | | |
+| Uptime | `/proc/uptime` | ≥ 1 day | ≥ 1 hour | ≥ 10 min | < 10 min (just rebooted) |
+| CPU load | `/proc/loadavg` ÷ `nproc` | < 50% | < 75% | < 100% | ≥ 100% |
+| Memory | `free -m` (uses *available*) | < 60% | < 75% | < 90% | ≥ 90% |
+| Disk `/` | `df` | < 60% | < 75% | < 85% | ≥ 85% |
+| Top 5 processes | `ps --sort=-%cpu` (busiest one) | < 50% | < 80% | < 95% | ≥ 95% |
+| Docker | `docker ps -a` | all OK | | exited containers | daemon down / restarting / unhealthy |
+| Open ports | `ss -tulpn` (public TCP ports) | ≤ 5 | ≤ 10 | ≤ 15 | > 15 |
+
+**Things I learned writing it:**
+- **CPU load only means something relative to the core count.** A load of 2.0 is 100% on 2 cores, but only 12% on 16 cores.
+- **Memory: use `available`, not `free`.** Linux fills free RAM with cache it can drop at any time.
+- **Overall grade = the worst grade.** `A < B < C < F` also sorts alphabetically, so a plain string comparison finds it.
+- **Escape command output before putting it into HTML** (`<`, `>`, `&`), or it can break the page.
+- **CSS lives in a separate `style.css`.** Jenkins' Content Security Policy blocks inline `<style>` in published HTML reports, but allows stylesheets from the report itself.
+- **Exit codes are how a script talks to CI.** `exit 2` means "finished, but something is graded F".
+- **Line endings:** `.sh` files must be saved with **LF**. A CRLF file from Windows fails on Linux with `$'\r': command not found`.
+
+_Next: test on the VM as `shopagent`, then the Jenkinsfile._
 
 ## Mission 3: Two Kitchens 🍳
 _In progress_
