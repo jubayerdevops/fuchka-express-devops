@@ -596,7 +596,18 @@ How a request flows: browser → `shop:8088` (nginx) → `/api/...` → `backend
    - A green ✔ on *Recent Deliveries* means GitHub reached Jenkins.
 4. Push any commit. The build starts by itself and the build page says *Started by GitHub push*.
 
-### 4.6 Rollback test (S5)
+### 4.6 First deploy: the shop is open (S4)
+
+Problems on the first runs and their fixes:
+1. `unauthorized: incorrect username or password` on push: the `dockerhub` credential had the wrong token. I tested the token with `docker login -u jubayer254`, pasting it at the hidden prompt, then saved the same token in Jenkins.
+2. `Could not find credentials entry with ID 'db-password'`: I had forgotten that credential. I added it as Secret text.
+3. On the first run the rollback crashed because shop had no older version yet. `post { failure }` now rolls back only when `last_good_tag` exists.
+
+http://192.168.56.10:8088 shows the shop name, the flavor, "Made by Jubayer", the menu from Django, a visit counter stored in Postgres, and **Version `db72b8f`**, the git short SHA of the deployed commit:
+
+![S4](screenshots/S4-shop-open.png)
+
+### 4.7 Rollback test (S5)
 
 I broke the backend on purpose: in `app/backend/Dockerfile`, gunicorn binds to `0.0.0.0:9999` instead of `8000`.
 - The unit tests still pass and the image still builds and pushes.
