@@ -271,7 +271,35 @@ bash scripts/linux/morning-report.sh <output_dir>    # writes <output_dir>/index
 - **Exit codes are how a script talks to CI.** `exit 2` means "finished, but something is graded F".
 - **Line endings:** `.sh` files must be saved with **LF**. A CRLF file from Windows fails on Linux with `$'\r': command not found`.
 
-_Next: test on the VM as `shopagent`, then the Jenkinsfile._
+### 2.4 Manual test on the VM, as the Jenkins user
+
+Before automating anything, I ran the script the same way Jenkins will: on `shop`, as `shopagent`.
+
+```bash
+git clone https://github.com/jubayerdevops/fuchka-express-devops.git /tmp/fx   # public repo, no login needed
+sudo -u shopagent bash /tmp/fx/scripts/linux/morning-report.sh /tmp/mr-test
+echo "exit code: $?"
+```
+
+```
+METRIC           VALUE                                         GRADE
+Uptime           up 30 minutes                                 C
+CPU load         load 0.34 on 4 cores = 8%                     A
+Memory           49% used (3910 MB total)                      A
+Disk /           53% used                                      A
+Top process      4.5% CPU                                      A
+Docker           0 running, 0 exited, 0 restarting, 0 unhealthy A
+Open ports       4 public TCP ports                            A
+OVERALL GRADE: C
+Report written to /tmp/mr-test/index.html
+exit code: 0
+```
+
+- **Overall C:** the overall grade is the worst grade, and the VM had only been up for 30 minutes.
+- **Exit code 0:** a C is not an F, so the build will stay green.
+- The report files are owned by `shopagent`, which proves the script ran with the agent's permissions.
+
+_Next: the Jenkinsfile._
 
 ## Mission 3: Two Kitchens 🍳
 _In progress_

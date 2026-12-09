@@ -1,0 +1,45 @@
+pipeline {
+    // WHERE: any agent with the label "linux" (= shop)
+    agent { label 'linux' }
+
+    // WHEN: every morning in the 8 o'clock hour
+    triggers {
+        cron('H 8 * * *')
+    }
+
+    options {
+        timestamps()                                    // time on every console line
+        buildDiscarder(logRotator(numToKeepStr: '30'))  // keep the last 30 builds only
+    }
+
+    stages {
+        stage('Collect & Grade') {
+            steps {
+                script {
+                    // returnStatus: give me the exit code instead of failing the build
+                    def rc = sh(script: 'bash scripts/linux/morning-report.sh report', returnStatus: true)
+                    if (rc == 2) {
+                        unstable('At least one metric got an F')
+                    } else if (rc != 0) {
+                        error("Morning report script crashed (exit code ${rc})")
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        // "always" = also when the build is UNSTABLE or FAILED
+        always {
+            archiveArtifacts artifacts: 'report/**', fingerprint: true
+            publishHTML(target: [
+                reportName           : 'Morning Report',
+                reportDir            : 'report',
+                reportFiles          : 'index.html',
+                keepAll              : true,
+                alwaysLinkToLastBuild: true,
+                allowMissing         : false
+            ])
+        }
+    }
+}
