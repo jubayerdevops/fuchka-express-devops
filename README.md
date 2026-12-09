@@ -10,7 +10,7 @@
 | 1 | Hire the Butler | 10 | ✅ Done |
 | 2 | Morning Report | 10 | ✅ Done |
 | 3 | Two Kitchens | 10 | ✅ Done |
-| 4 | Open the Shop | 20 | ⏳ |
+| 4 | Open the Shop | 20 | 🔄 In progress |
 | 5 | Eid Rush | 15 | ⏳ |
 | 6 | The Night Watchman | 15 | ⏳ |
 | 7 | Chaos Night | 10 | ⏳ |
@@ -512,7 +512,97 @@ The *Stages* view shows **Kitchens (2)** splitting into **Linux Kitchen** and **
 | A failing script → `post { failure { ... } }` names the kitchen | build #2, S3e |
 
 ## Mission 4: Open the Shop 🏪
-_In progress_
+
+**Goal:** deploy the 3-tier app (React → Django → Postgres) from Git to `shop`. A GitHub webhook triggers the build on every push. Stages: Checkout → Test → Docker build (tag = git short SHA) → Push to Docker Hub → Deploy over SSH → Health check, with an **automatic rollback** when the health check fails.
+
+### 4.1 Docker Hub credential
+
+Jenkins pushes images to Docker Hub as `jubayer254`, using a **Personal Access Token** instead of the real password: it can be revoked at any time and only works for Docker Hub.
+
+1. hub.docker.com → *Account Settings → Personal access tokens → Generate new token* (description `jenkins`, **Read & Write**).
+2. *Jenkins → Manage Jenkins → Credentials → Global → Add Credentials*:
+
+| Field | Value |
+|---|---|
+| Kind | Username with password |
+| Username | `jubayer254` |
+| Password | the Docker Hub token |
+| ID | `dockerhub` |
+
+- `docker login` on `shop` is **not** needed: Jenkins logs in with the credential when it pushes, and the images are public, so `shop` can pull them without logging in.
+- **⚠️ Lesson learned:** I accidentally pasted a token into a chat. A token works like a password, so the fix is to **revoke it on Docker Hub and generate a new one**. Never put a token in chat, screenshots, the repo or on the command line. To test a login safely, run `docker login -u jubayer254` and paste the token at the hidden `Password:` prompt.
+
+### 4.2 Database password credential
+
+Postgres needs a password. It lives **only in Jenkins**, never in Git. *Jenkins → Credentials → Add*: Kind **Secret text**, Secret = any strong password, ID **`db-password`**.
+
+### 4.3 The app: which file does what
+
+```
+app/
+├── backend/            Django API (gunicorn, port 8000)
+│   ├── api/views.py    /api/health/ (runs SELECT 1 on Postgres) and /api/info/ (shop data + visit counter)
+│   ├── api/tests.py    3 unit tests, run in the pipeline's Test stage
+│   └── Dockerfile      python:3.12-slim, non-root user, runs migrations then gunicorn
+├── frontend/           React (Vite) page: shop name, flavor, menu, visits, version
+│   ├── nginx.conf      serves the React build; forwards /api/ to the backend container
+│   └── Dockerfile      2 stages: node builds the app → nginx serves it (small image)
+├── docker-compose.yml  db (postgres:16) + backend + frontend, port 8088 on shop
+├── deploy.sh           runs ON shop: deploy <tag> | mark-good <tag> | rollback
+└── Jenkinsfile         the pipeline
+```
+
+How a request flows: browser → `shop:8088` (nginx) → `/api/...` → `backend:8000` (Django) → `db:5432` (Postgres).
+
+- The image tag is the **git short SHA** (e.g. `a1b2c3d`), so every running version points back to one exact commit.
+- The page footer shows that SHA as **Version**, so the browser proves which commit is live.
+- Port **8088** is used because 80 and 3000 were already taken on the VM.
+
+**Tested locally before pushing:**
+- `DB_ENGINE=sqlite python manage.py test` → 3/3 OK
+- `npm run build` → OK
+- `bash -n deploy.sh` → OK
+
+### 4.4 The pipeline (`app/Jenkinsfile`)
+
+| Stage | What it does |
+|---|---|
+| Checkout | `checkout scm`, then `TAG = git rev-parse --short HEAD`; the build is named `#N <sha>` |
+| Test | runs the Django tests in a throw-away `python:3.12-slim` container with SQLite (no Postgres needed) |
+| Build images | `docker build` for backend and frontend, both tagged `:$TAG` |
+| Push to Docker Hub | `withCredentials(dockerhub)` → `docker login --password-stdin` → push → logout |
+| Deploy over SSH | copies `docker-compose.yml` and `deploy.sh` to `shop:/home/shopagent/tea-adda`, sends the DB password over SSH **stdin** into `secrets.env` (mode 600), runs `deploy.sh deploy $TAG` |
+| Health check | `curl -f http://192.168.56.10:8088/api/health/`, 20 tries × 3 s |
+| post success | `deploy.sh mark-good $TAG` saves this SHA in `last_good_tag` |
+| post failure | `deploy.sh rollback` restarts the stack on the SHA in `last_good_tag` and waits until it is healthy |
+
+**Why the rollback works:** every good version's images stay on Docker Hub (and on shop). Rolling back simply writes the old `TAG` into `.env` and runs `docker compose up -d` again. No rebuild is needed.
+
+**Secrets:** the Docker Hub token, the SSH key and the DB password only exist inside Jenkins credentials. Jenkins masks them in the logs as `****`. On shop the password sits in `secrets.env` and `.env` with mode 600. Neither file is in Git.
+
+### 4.5 Jenkins job and webhook
+
+1. *New Item* → `tea-adda-deploy` → **Pipeline** → *GitHub project* URL = repo URL → tick **GitHub hook trigger for GITScm polling** → *Pipeline script from SCM* → Git → repo URL → branch `*/main` → Script Path **`app/Jenkinsfile`**.
+2. Jenkins runs inside my private network, so GitHub can't reach it. A **Cloudflare quick tunnel** gives it a temporary public HTTPS address:
+   ```powershell
+   winget install Cloudflare.cloudflared
+   cloudflared tunnel --url http://192.168.56.10:8080
+   ```
+   This prints a `https://<random>.trycloudflare.com` URL.
+3. GitHub repo → *Settings → Webhooks → Add webhook*:
+   - Payload URL: `https://<random>.trycloudflare.com/github-webhook/` (the trailing `/` matters)
+   - Content type: `application/json`
+   - Event: just the push event.
+   - A green ✔ on *Recent Deliveries* means GitHub reached Jenkins.
+4. Push any commit. The build starts by itself and the build page says *Started by GitHub push*.
+
+### 4.6 Rollback test (S5)
+
+I broke the backend on purpose: in `app/backend/Dockerfile`, gunicorn binds to `0.0.0.0:9999` instead of `8000`.
+- The unit tests still pass and the image still builds and pushes.
+- nginx can't reach the backend, so the health check gets **502** 20 times and fails.
+- `post { failure }` runs `deploy.sh rollback`, and the previous good SHA comes back up.
+- After that I reverted the commit.
 
 ## Mission 5: Eid Rush 🌙
 _In progress_

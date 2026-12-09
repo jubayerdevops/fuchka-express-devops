@@ -38,3 +38,10 @@ remoting/
 Thumbs.db
 .vscode/
 .idea/
+
+# App runtime files
+secrets.env
+last_good_tag
+*.sqlite3
+__pycache__/
+*.pyc
