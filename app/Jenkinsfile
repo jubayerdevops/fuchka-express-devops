@@ -110,7 +110,8 @@ pipeline {
         }
         failure {
             echo "Deploy of ${env.TAG} failed: rolling back to the last good version"
-            script { onShop("bash ${env.DEPLOY_DIR}/deploy.sh rollback") }
+            // On the very first deploy there is nothing to roll back to yet
+            script { onShop("if [ -f ${env.DEPLOY_DIR}/last_good_tag ]; then bash ${env.DEPLOY_DIR}/deploy.sh rollback; else echo No good version on shop yet, nothing to roll back; fi") }
         }
     }
 }
