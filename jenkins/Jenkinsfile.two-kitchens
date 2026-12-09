@@ -1,0 +1,71 @@
+// Mission 3 - Two Kitchens
+// Linux kitchen (shop) and Windows kitchen (accounts-pc) clean up, in parallel.
+pipeline {
+    agent none      // no default agent: each kitchen picks its own
+
+    parameters {
+        choice(name: 'TARGET', choices: ['both', 'linux', 'windows'],
+               description: 'Which kitchen(s) to run')
+        choice(name: 'SIMULATE_FAILURE', choices: ['none', 'linux', 'windows'],
+               description: 'Make one kitchen fail on purpose, to test the failure message')
+    }
+
+    options {
+        timestamps()
+    }
+
+    stages {
+        stage('Kitchens') {
+            parallel {
+                stage('Linux Kitchen') {
+                    when {
+                        beforeAgent true      // decide BEFORE grabbing the agent
+                        expression { params.TARGET in ['linux', 'both'] }
+                    }
+                    agent { label 'linux' }
+                    steps {
+                        sh 'bash scripts/linux/linux-kitchen.sh'
+                    }
+                    post {
+                        failure {
+                            script { env.LINUX_KITCHEN_FAILED = 'true' }
+                            echo '>>> LINUX KITCHEN FAILED on shop - see the Linux Kitchen log above <<<'
+                        }
+                    }
+                }
+                stage('Windows Kitchen') {
+                    when {
+                        beforeAgent true
+                        expression { params.TARGET in ['windows', 'both'] }
+                    }
+                    agent { label 'windows' }
+                    steps {
+                        bat 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\windows\\windows-kitchen.ps1'
+                    }
+                    post {
+                        failure {
+                            script { env.WINDOWS_KITCHEN_FAILED = 'true' }
+                            echo '>>> WINDOWS KITCHEN FAILED on accounts-pc - see the Windows Kitchen log above <<<'
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "All selected kitchens are clean (TARGET=${params.TARGET})."
+        }
+        failure {
+            script {
+                def failed = []
+                if (env.LINUX_KITCHEN_FAILED == 'true')   { failed << 'LINUX kitchen (shop)' }
+                if (env.WINDOWS_KITCHEN_FAILED == 'true') { failed << 'WINDOWS kitchen (accounts-pc)' }
+                echo '=================================================='
+                echo " KITCHEN ALERT: ${failed.join(' and ')} FAILED"
+                echo '=================================================='
+            }
+        }
+    }
+}

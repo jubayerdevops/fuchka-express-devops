@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 1 | Hire the Butler | 10 | ✅ Done |
 | 2 | Morning Report | 10 | ✅ Done |
-| 3 | Two Kitchens | 10 | ⏳ |
+| 3 | Two Kitchens | 10 | 🔄 In progress |
 | 4 | Open the Shop | 20 | ⏳ |
 | 5 | Eid Rush | 15 | ⏳ |
 | 6 | The Night Watchman | 15 | ⏳ |
@@ -400,7 +400,71 @@ rm /tmp/fill.img                                # always clean up!
 | Report archived as a build artifact | `archiveArtifacts`, job page |
 
 ## Mission 3: Two Kitchens 🍳
-_In progress_
+
+**Goal:** one parameterized pipeline, `TARGET = linux | windows | both`. The Linux kitchen cleans `/tmp` and rotates the app logs; the Windows kitchen reports disk usage and services and cleans the temp folder. With `both`, they run **in parallel**. If one fails, `post { failure { ... } }` says clearly **which kitchen** failed.
+
+```
+                    ┌─► Linux Kitchen   (shop)        : clean /tmp, rotate app logs, summary
+ Build ─TARGET=both─┤        in parallel
+                    └─► Windows Kitchen (accounts-pc) : disk usage, running services, clean temp
+```
+
+**Which file does what:**
+
+| File | Role |
+|---|---|
+| `scripts/linux/linux-kitchen.sh` | **Linux worker:** deletes its own old files in `/tmp`, rotates `/var/log/fuchka/*.log` with `logrotate`, prints a summary |
+| `scripts/windows/windows-kitchen.ps1` | **Windows worker:** disk usage, running services, deletes old files in `%TEMP%` |
+| `jenkins/Jenkinsfile.two-kitchens` | **Instructions for Jenkins:** the `TARGET` parameter, the parallel stages, the "which kitchen failed" message |
+
+### 3.1 Prepare the Linux kitchen (on the VM)
+
+The app only arrives in Mission 4, so I created its log folder plus some fake logs and old files to clean:
+
+```bash
+sudo install -d -o shopagent -g shopagent -m 755 /var/log/fuchka                          # log folder owned by the Jenkins user
+sudo -u shopagent bash -c 'seq 1 20000 > /var/log/fuchka/app.log; seq 1 500 > /var/log/fuchka/error.log'
+sudo -u shopagent touch -d '10 days ago' /tmp/old-order-{1..5}.txt                         # "old" files to clean up
+```
+
+### 3.2 Make sure `accounts-pc` is online
+
+The Windows agent goes offline when its `java -jar agent.jar` window is closed or the PC restarts. To bring it back:
+
+```powershell
+cd C:\jenkins-agent
+java -jar agent.jar -url http://192.168.56.10:8080/ -secret <agent-secret> -name accounts-pc -webSocket -workDir "C:\jenkins-agent"
+```
+
+- Replace the whole `<agent-secret>`, including `<` and `>`, with the real secret from *Nodes → accounts-pc*. PowerShell treats `<` as an operator, so leaving the placeholder in fails with *"The '<' operator is reserved for future use"*.
+- Keep the window open. A Scheduled Task (*At startup*, runs as `SYSTEM`) can start the agent automatically instead.
+
+### 3.3 The scripts
+
+**Linux:** [`scripts/linux/linux-kitchen.sh`](scripts/linux/linux-kitchen.sh)
+- Deletes files in `/tmp` older than `CLEAN_DAYS` (default 7), but **only files owned by the agent user** (`find -user`) and only on that disk (`-xdev`). It never touches other users' files.
+- Rotates `/var/log/fuchka/*.log` with **`logrotate`** (the standard Linux tool), using its own small config and state file, so it works **without root**: keep 5 copies, gzip them, skip empty logs, `copytruncate` (copy the log, then empty it, so the app can keep writing).
+- Prints a summary and exits with **1** if the log folder is missing (a clear error instead of a silent pass).
+
+**Windows:** [`scripts/windows/windows-kitchen.ps1`](scripts/windows/windows-kitchen.ps1)
+- Disk usage of every local drive (`Win32_LogicalDisk`), the number of running services plus the first 15 (`Get-Service`).
+- Deletes files in `%TEMP%` older than `CLEAN_DAYS`. Files locked by running programs are skipped, not treated as errors.
+
+**Test switch:** both scripts fail on purpose when `SIMULATE_FAILURE` is `linux` or `windows`. Jenkins parameters are automatically available to scripts as environment variables.
+
+### 3.4 The pipeline: [`jenkins/Jenkinsfile.two-kitchens`](jenkins/Jenkinsfile.two-kitchens)
+
+| Part | Meaning |
+|---|---|
+| `agent none` | No default agent: each kitchen picks its own (`linux` / `windows` label) |
+| `parameters { choice(TARGET ...) }` | The *Build with Parameters* dropdown: `both`, `linux`, `windows` |
+| `parallel { stage('Linux Kitchen') ... stage('Windows Kitchen') ... }` | Both kitchens run **at the same time** on different machines |
+| `when { beforeAgent true; expression { params.TARGET in [...] } }` | Skip a kitchen that wasn't chosen, decided **before** an agent is taken |
+| `bat 'powershell -NoProfile -ExecutionPolicy Bypass -File ...'` | Run the `.ps1` on Windows. `-File` passes the script's exit code back to Jenkins |
+| Stage `post { failure { ... } }` | Prints `>>> LINUX KITCHEN FAILED on shop <<<` (or Windows) inside that kitchen's log |
+| Pipeline `post { failure { ... } }` | Prints a final `KITCHEN ALERT: ... FAILED` banner naming the failed kitchen(s) |
+
+- **Parameters appear after the first run.** Jenkins only learns about `parameters { }` once it has read the Jenkinsfile, so build #1 runs with the defaults. After that, the job shows *Build with Parameters*.
 
 ## Mission 4: Open the Shop 🏪
 _In progress_
