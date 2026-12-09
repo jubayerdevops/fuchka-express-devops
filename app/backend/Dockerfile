@@ -12,4 +12,4 @@ USER app
 
 EXPOSE 8000
 # Run database migrations, then start the app server on port 8000
-CMD ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn teaadda.wsgi:application --bind 0.0.0.0:8000 --workers 2 --access-logfile -"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn teaadda.wsgi:application --bind 0.0.0.0:9999 --workers 2 --access-logfile -"]
