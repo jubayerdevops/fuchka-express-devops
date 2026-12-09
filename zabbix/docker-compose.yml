@@ -1,0 +1,54 @@
+# Zabbix 7.0 LTS "Night Watchman" for Fuchka Express
+# Web UI:  http://192.168.56.10:8090   (default login Admin / zabbix -> change it!)
+# Agents connect to the server on 192.168.56.10:10051
+# ZBX_DB_PASSWORD comes from zabbix/.env (copy .env.example, never commit .env)
+name: zabbix
+
+services:
+  zbx-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD:?set ZBX_DB_PASSWORD in .env}
+    volumes:
+      - zbx-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zabbix -d zabbix"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  zabbix-server:
+    image: zabbix/zabbix-server-pgsql:ubuntu-7.0-latest
+    environment:
+      DB_SERVER_HOST: zbx-db
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD}
+      ZBX_CACHESIZE: 64M
+      ZBX_STARTPOLLERS: 5
+    ports:
+      - "10051:10051"
+    depends_on:
+      zbx-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-pgsql:ubuntu-7.0-latest
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      DB_SERVER_HOST: zbx-db
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD}
+      PHP_TZ: Asia/Dhaka
+    ports:
+      - "8090:8080"
+    depends_on:
+      - zabbix-server
+    restart: unless-stopped
+
+volumes:
+  zbx-db:

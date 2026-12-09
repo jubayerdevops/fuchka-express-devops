@@ -10,7 +10,7 @@
 | 1 | Hire the Butler | 10 | ✅ Done |
 | 2 | Morning Report | 10 | ✅ Done |
 | 3 | Two Kitchens | 10 | ✅ Done |
-| 4 | Open the Shop | 20 | 🔄 In progress |
+| 4 | Open the Shop | 20 | ✅ Done |
 | 5 | Eid Rush | 15 | ⏳ |
 | 6 | The Night Watchman | 15 | ⏳ |
 | 7 | Chaos Night | 10 | ⏳ |
@@ -614,6 +614,37 @@ I broke the backend on purpose: in `app/backend/Dockerfile`, gunicorn binds to `
 - nginx can't reach the backend, so the health check gets **502** 20 times and fails.
 - `post { failure }` runs `deploy.sh rollback`, and the previous good SHA comes back up.
 - After that I reverted the commit.
+
+**Webhook proof.** GitHub delivered the `push` event through the Cloudflare tunnel to `/github-webhook/`, and Jenkins answered **200**:
+
+![S5a](screenshots/S5a-webhook-delivery.png)
+
+Jenkins started the build by itself, with no click: *"Started by GitHub push by jubayerdevops"*:
+
+![S5b](screenshots/S5b-started-by-github-push.png)
+
+**Gotcha:** my first "break" commit (`de79254`) didn't break anything. The PowerShell `-replace` line never changed the Dockerfile, so the commit only held the README. Build #4 was green and `de79254` became the new last good version. Lesson: run **`git show --stat HEAD`** before pushing, to check the commit really contains what you think.
+
+**The real break** was build #5, `c242c6b`:
+1. Test, Build and Push passed; the deploy started the broken backend.
+2. Health check: `curl: (22) The requested URL returned error: 502`, 20 times, then **`HEALTH CHECK FAILED for version c242c6b`**.
+3. `post { failure }`: **`==> ROLLBACK to last good version de79254`**. Compose recreated the backend and frontend on the old images.
+4. **`Healthy after 2 check(s)`** → **`Rollback complete, running de79254`**. The shop was down for about 10 seconds and needed no human.
+5. The build is red (correct: the deploy failed), but the shop kept running.
+
+![S5](screenshots/S5-rollback.png)
+
+Finally, `git revert --no-edit HEAD` and push: the webhook built the fixed version, and it went green.
+
+### Mission 4 checklist
+
+| Requirement | Proof |
+|---|---|
+| 3-tier app (React → Django → Postgres) with my name and flavor | S4 |
+| Pipeline: Checkout → Test → Build (tag = git SHA) → Push to Docker Hub → Deploy over SSH → Health check | `app/Jenkinsfile`, S5 |
+| Secrets only in Jenkins credentials (`dockerhub`, `shop-ssh`, `db-password`) | §4.1, §4.2, `****` in logs |
+| GitHub webhook triggers the build | S5a, S5b |
+| Automatic rollback when the health check fails | S5 |
 
 ## Mission 5: Eid Rush 🌙
 _In progress_
