@@ -12,7 +12,7 @@
 | 3 | Two Kitchens | 10 | ✅ Done |
 | 4 | Open the Shop | 20 | ✅ Done |
 | 5 | Eid Rush | 15 | ⏳ |
-| 6 | The Night Watchman | 15 | ⏳ |
+| 6 | The Night Watchman | 15 | ✅ Done |
 | 7 | Chaos Night | 10 | ⏳ |
 | 8 | Postmortem | 10 | ⏳ |
 
@@ -650,7 +650,145 @@ Finally, `git revert --no-edit HEAD` and push: the webhook built the fixed versi
 _In progress_
 
 ## Mission 6: The Night Watchman 🔦
-_In progress_
+
+**Goal:** Zabbix watches both machines and the app, and reports to my phone on Telegram when something breaks. A War Room dashboard shows everything on one screen.
+
+```
+ zabbix-agent2 (VM, jubayer-shop) ──active checks──►┐
+ zabbix-agent2 (Windows, accounts-pc) ──────────────►├─► zabbix-server :10051 ──► Telegram bot ──► my phone
+ web scenarios: /api/health/ and Jenkins /login ────►┘        │
+                                                         zabbix-web :8090 (War Room dashboard)
+```
+
+### 6.1 Zabbix server (Docker Compose on the VM)
+
+[`zabbix/docker-compose.yml`](zabbix/docker-compose.yml) runs **Zabbix 7.0 LTS** in 3 containers: Postgres, zabbix-server (port 10051) and zabbix-web (port **8090**, because 8080 = Jenkins and 8088 = shop). The DB password lives in `zabbix/.env` (mode 600, git-ignored); only `.env.example` is committed.
+
+```bash
+git clone https://github.com/jubayerdevops/fuchka-express-devops.git ~/fuchka
+cd ~/fuchka/zabbix && cp .env.example .env && nano .env && chmod 600 .env
+sudo docker compose up -d && sudo docker compose ps
+```
+Log in at http://192.168.56.10:8090 as `Admin` / `zabbix`, then **change the password straight away**.
+
+### 6.2 Zabbix Agent 2 on both machines
+
+**Linux (VM):**
+```bash
+wget https://repo.zabbix.com/zabbix/7.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_7.0+ubuntu24.04_all.deb
+sudo dpkg -i zabbix-release_latest_7.0+ubuntu24.04_all.deb
+sudo apt update && sudo apt install -y zabbix-agent2
+# zabbix_agent2.conf: Server=127.0.0.1,172.16.0.0/12,192.168.56.10  ServerActive=192.168.56.10:10051
+#                     Hostname=jubayer-shop  HostMetadata=fuchka-linux
+sudo systemctl enable --now zabbix-agent2
+```
+`172.16.0.0/12` is in `Server=` because the server runs in a Docker container, so its checks come from a Docker bridge IP.
+
+**Windows (accounts-pc).** winget doesn't have the agent, so I installed the MSI silently from an **Administrator** PowerShell:
+```powershell
+Invoke-WebRequest https://cdn.zabbix.com/zabbix/binaries/stable/7.0/7.0.32/zabbix_agent2-7.0.32-windows-amd64-openssl.msi -OutFile zabbix_agent2.msi
+msiexec /i zabbix_agent2.msi /qn /l*v zbx-install.log SERVER=192.168.56.10 SERVERACTIVE=192.168.56.10:10051 HOSTNAME=accounts-pc HOSTMETADATA=fuchka-windows
+New-NetFirewallRule -DisplayName "Zabbix Agent 2" -Direction Inbound -Protocol TCP -LocalPort 10050 -Action Allow
+```
+- **Gotcha:** in a normal PowerShell window `/qn` fails *silently*. The log said **Error 1925: insufficient privileges**. Always read the `/l*v` log when a silent install "does nothing".
+
+### 6.3 Auto-registration (hosts add themselves)
+
+Each agent sends `HostMetadata`. In *Alerts → Actions → Autoregistration actions*, two rules turn that into a configured host:
+
+| Action | Condition | Operations |
+|---|---|---|
+| Fuchka Linux autoregister | Host metadata contains `fuchka-linux` | Add host, add to group *Linux servers*, link *Linux by Zabbix agent active* |
+| Fuchka Windows autoregister | Host metadata contains `fuchka-windows` | Add host, add to group *Windows servers*, link *Windows by Zabbix agent active* |
+
+Gotchas:
+- In the operation popup the default is "Send message". Switch it to *Add host* and the others.
+- Groups must be **chosen** with *Select*; typed text isn't saved.
+- The *Windows servers* group doesn't exist in 7.0, so I created it first in *Data collection → Host groups*.
+- jubayer-shop registered *before* I added the template operation, and auto-registration doesn't run again for an existing host. I linked the template by hand.
+- I unlinked the agent template from the built-in "Zabbix server" host. It pointed at 127.0.0.1 inside the container, where no agent runs, and it duplicated jubayer-shop.
+
+![S8b](screenshots/S8b-zabbix-hosts.png)
+
+### 6.4 What is watched (triggers)
+
+| Alert | How |
+|---|---|
+| CPU > 80% for 5 min | template trigger *High CPU utilization* (5-minute average); host macro `{$CPU.UTIL.CRIT}=80` on both hosts |
+| Disk > 85% | template trigger *Space is critically low*; host macro `{$VFS.FS.PUSED.MAX.CRIT}=85` on both hosts |
+| Backend down | web scenario **Tea Adda health**: `GET http://192.168.56.10:8088/api/health/` must return 200, every 30 s. The trigger `last(/jubayer-shop/web.test.fail[Tea Adda health])<>0` has severity **High** |
+| Jenkins down | web scenario **Jenkins**: `GET http://192.168.56.10:8080/login` must return 200. The trigger `last(/jubayer-shop/web.test.fail[Jenkins])<>0` has severity **High** |
+
+The health endpoint runs `SELECT 1`, so this check also catches a **dead database**, not only a dead web server.
+- **Gotcha:** the trigger references the scenario **by its exact name**. `Incorrect item key "web.test.fail[...]"` means the scenario doesn't exist or is spelled differently.
+
+### 6.5 Telegram alerts
+
+1. **@BotFather** → `/newbot` → token. Send `/start` to the bot, then read the chat ID from `https://api.telegram.org/bot<TOKEN>/getUpdates`.
+2. *Alerts → Media types → **Telegram***: `api_token` = token, Enabled. The **Test** popup needs fake values (`event_source=0`, `event_value=1`, severities…), otherwise it fails with `Incorrect "event_source"`. In Zabbix 7.0 the recipient field is named `api_chat_id`.
+3. *Users → Admin → **Media***: Telegram, Send to = chat ID. Then click **Update** on the user form, or nothing is saved.
+4. *Alerts → Actions → Trigger actions → **Report problems to Zabbix administrators** → Enabled*. It ships **disabled**.
+
+![S8c](screenshots/S8c-telegram-test.png)
+
+**Debugging "no Telegram message".** *Reports → **Action log*** shows every send attempt and its error. Mine showed:
+1. no rows, because the action was disabled
+2. **"No media defined for user"**, because the media wasn't saved on Admin
+
+Also: Zabbix only notifies when a problem **starts**. Restarting the backend for 16 s didn't close the old problem, because the web check runs every 30 s, so no new alert was sent. You have to wait for **RESOLVED** before testing again.
+
+**Security:** the bot token is a password. It showed up in a screenshot, so I revoked it with BotFather `/revoke` and saved the new one only in Zabbix.
+
+### 6.6 Real alert test (S8)
+
+I stopped the backend on purpose:
+
+![S8d](screenshots/S8d-terminal-stop-backend.png)
+
+| Event | Time (Dhaka) |
+|---|---|
+| `docker stop tea-adda-backend-1` | 04:38:52 |
+| Zabbix problem *Tea Adda backend DOWN* started | 04:39:01 (Telegram shows UTC 22:39:01, because the server container runs in UTC) |
+| Telegram message on my phone | 04:39 |
+
+**Detection took about 9 seconds.**
+
+![S8](screenshots/S8-telegram-alert.png)
+
+![S8e](screenshots/S8e-zabbix-problems.png)
+
+### 6.7 War Room dashboard (S9)
+
+*Dashboards → Create dashboard* `Fuchka War Room`:
+
+| Widget | Shows |
+|---|---|
+| Problems *Active incidents* | open problems of Warning severity and above |
+| Graph *CPU utilization* | accounts-pc and jubayer-shop, one data set each (host pattern + item pattern) |
+| Graph *Disk used %* | `*Space utilization*` on both hosts |
+| Item value *Tea Adda health* / *Jenkins* | `web.test.fail`: 0 = OK, anything else = the failed step |
+| Host availability | agents up/down |
+| Clock | Dhaka time |
+
+During the outage the dashboard shows it all at once:
+- **Tea Adda health = 1**, meaning step 1 (`/api/health/`) is failing
+- **Jenkins = 0**, OK
+- **Tea Adda backend DOWN** in Active incidents
+- CPU of both hosts, disk at about 62%, both agents available
+
+![S9](screenshots/S9-war-room.png)
+
+**Lesson:** I forgot to restart the backend after the S8 test, so the shop stayed down for **5 hours**. Zabbix kept showing the problem the whole time, but **alerting is not the same as fixing**. That is exactly the gap Mission 7 measures: MTTD (time to detect) vs MTTR (time to recover).
+
+### Mission 6 checklist
+
+| Requirement | Proof |
+|---|---|
+| Zabbix server + web (Docker) | §6.1 |
+| Agent 2 on Linux and Windows, auto-registered | S8b |
+| Triggers: CPU > 80% for 5 min, disk > 85%, backend down, Jenkins down | §6.4 |
+| Telegram alerts | S8c, S8 |
+| War Room dashboard | S9 |
 
 ## Mission 7: Chaos Night 🐒
 _In progress_

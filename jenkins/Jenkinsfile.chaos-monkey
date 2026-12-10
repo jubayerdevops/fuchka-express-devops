@@ -1,0 +1,67 @@
+// Mission 7: Chaos Night
+// Break one thing on purpose, let Zabbix catch it (Telegram alert), heal it,
+// and measure MTTD / MTTR from the Zabbix API timestamps.
+pipeline {
+    agent { label 'linux' }
+
+    parameters {
+        choice(name: 'CHAOS', choices: ['stop-backend', 'cpu-stress', 'fill-disk'],
+               description: 'stop-backend: docker stop the Django API | cpu-stress: stress-ng ~95% CPU | fill-disk: fill / to 88%')
+        string(name: 'HEAL_DELAY', defaultValue: '30',
+               description: 'Seconds the on-call engineer needs to react after the alert')
+    }
+
+    options {
+        timestamps()
+        timeout(time: 40, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        ZBX_URL  = 'http://192.168.56.10:8090/api_jsonrpc.php'
+        ZBX_HOST = 'jubayer-shop'
+    }
+
+    stages {
+        stage('Pre-flight') {
+            steps {
+                sh '''
+                    whoami && hostname && date
+                    command -v stress-ng >/dev/null || { echo "stress-ng is not installed"; exit 1; }
+                    curl -fsS http://192.168.56.10:8088/api/health/ && echo
+                    df -h /
+                '''
+            }
+        }
+
+        stage('Unleash the monkey') {
+            steps {
+                withCredentials([string(credentialsId: 'zabbix-api-token', variable: 'ZBX_TOKEN')]) {
+                    sh 'python3 -u scripts/linux/chaos_monkey.py "$CHAOS"'
+                }
+            }
+        }
+
+        stage('Verify the shop') {
+            steps {
+                sh 'curl -fsS http://192.168.56.10:8088/api/health/ && echo && echo "Shop is healthy again"'
+            }
+        }
+    }
+
+    post {
+        success {
+            script { currentBuild.description = readFile('chaos-result.txt').trim() }
+        }
+        always {
+            archiveArtifacts artifacts: 'chaos-report.md', allowEmptyArchive: true
+            // Safety net: never leave the shop broken, even if the pipeline crashed
+            sh '''
+                docker start tea-adda-backend-1 >/dev/null 2>&1 || true
+                pkill -f stress-ng || true
+                rm -f ~/chaos-fill.img
+            '''
+        }
+    }
+}
