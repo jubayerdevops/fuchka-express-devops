@@ -11,7 +11,7 @@
 | 2 | Morning Report | 10 | ✅ Done |
 | 3 | Two Kitchens | 10 | ✅ Done |
 | 4 | Open the Shop | 20 | ✅ Done |
-| 5 | Eid Rush | 15 | 🔄 In progress |
+| 5 | Eid Rush | 15 | ✅ Done |
 | 6 | The Night Watchman | 15 | ✅ Done |
 | 7 | Chaos Night | 10 | ✅ Done |
 | 8 | Postmortem | 10 | ✅ Done |
@@ -685,9 +685,56 @@ Bug found by that test: AWS rejects `>` in security group rule descriptions (`"Z
 2. Job `eid-rush`, Pipeline from SCM, Script Path `jenkins/Jenkinsfile.eid-rush` → **Build with Parameters** (STALLS=2) → review the plan → click **Apply** at the approval step.
 3. Job `eid-over`, Script Path `jenkins/Jenkinsfile.eid-over` → Build with `CONFIRM=destroy`.
 
-S6_PLACEHOLDER
+### 5.4 Eid Rush: plan, approval, apply (S6)
 
-S7_PLACEHOLDER
+Build #1 of `eid-rush`:
+- **AWS + state backend:** moto started; the bucket (versioned) and the lock table were created.
+- fmt ✔, init ✔ (S3 backend), validate ✔.
+- **plan:** `Plan: 3 to add, 0 to change, 0 to destroy`. Every resource gets `tags_all` with **Owner = jubayerdevops**, Project, Event and ManagedBy.
+- **Approval:** the pipeline **stopped and waited** (`Open 2 Eid Rush stall(s)? ... Apply or Abort`). Nothing was created until I clicked **Apply**.
+
+![S6](screenshots/S6-eid-rush-approval.png)
+
+- **apply:** 2 stalls + 1 security group. Outputs: instance IDs and private IPs.
+- **Verify in AWS:**
+  - `eid-stall-1` and `eid-stall-2` are **running** (t3.micro)
+  - the state file `eid-rush/terraform.tfstate` is in S3
+  - the DynamoDB lock table holds the state's `-md5` digest, which proves the lock table is in use
+
+![S6b](screenshots/S6b-eid-rush-verify.png)
+
+### 5.5 Eid is over: destroy with proof (S7)
+
+`eid-over` has a guard rail:
+- Build #1 ran with an empty `CONFIRM` and **stopped at the Safety check** (*"Refusing to destroy: CONFIRM is '', it must be exactly 'destroy'"*). A misclick can't delete production.
+- Build #2 ran with `CONFIRM=destroy`:
+  1. init used the **same remote state from S3**, even though this is a different job and workspace.
+  2. `state list` showed the 3 resources.
+  3. `plan -destroy` → apply.
+  4. **Proof: nothing left:**
+
+| Check | Result |
+|---|---|
+| `whoami && hostname && date` | `shopagent` · `jubayer-shop` · Thu Dec 10 10:40:49 +06 2026 |
+| Resources in Terraform state | **0** |
+| EC2 instances tagged `Owner=jubayerdevops` still alive | **0** |
+| `eid-stall-1`, `eid-stall-2` | **terminated** |
+| Result | `EID IS OVER: all stalls closed, nothing left running` → SUCCESS |
+
+![S7](screenshots/S7-eid-over-destroy-proof.png)
+
+**The proof stage fails the build** if anything is left in the state or still running. "Destroy finished" is not trusted on its own; the cloud is checked afterwards.
+
+### Mission 5 checklist
+
+| Requirement | Proof |
+|---|---|
+| Terraform: fmt, validate, plan, **input approval**, apply | S6 |
+| Security group + EC2 tagged `Owner=jubayerdevops`, user_data installs the Zabbix agent | S6, `main.tf`, `user_data.sh.tftpl` |
+| Remote state in S3 with **DynamoDB locking** | S6b |
+| AWS credentials only from Jenkins | `credentials()` in both Jenkinsfiles |
+| `eid-over` destroy only with `CONFIRM=destroy` | §5.5 |
+| Destroy proof | **S7** |
 
 ## Mission 6: The Night Watchman 🔦
 
