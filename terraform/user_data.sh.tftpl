@@ -1,0 +1,20 @@
+#!/bin/bash
+# Runs once at first boot of every Eid stall (cloud-init).
+# Installs Zabbix Agent 2 so the stall auto-registers in the Night Watchman (Mission 6).
+set -eux
+hostnamectl set-hostname ${hostname}
+
+wget -q https://repo.zabbix.com/zabbix/7.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_7.0+ubuntu24.04_all.deb
+dpkg -i zabbix-release_latest_7.0+ubuntu24.04_all.deb
+apt-get update
+apt-get install -y zabbix-agent2
+
+sed -i \
+  -e "s/^Server=.*/Server=${zabbix_server}/" \
+  -e "s/^ServerActive=.*/ServerActive=${zabbix_server}:10051/" \
+  -e "s/^Hostname=.*/Hostname=${hostname}/" \
+  /etc/zabbix/zabbix_agent2.conf
+echo "HostMetadata=fuchka-linux" >> /etc/zabbix/zabbix_agent2.conf
+
+systemctl enable --now zabbix-agent2
+systemctl restart zabbix-agent2

@@ -1,0 +1,94 @@
+// Mission 5: Eid Rush
+// Open extra fuchka stalls (EC2) with Terraform:
+// fmt -> init (S3 state + DynamoDB lock) -> validate -> plan -> human approval -> apply
+pipeline {
+    agent { label 'linux' }
+
+    parameters {
+        string(name: 'STALLS', defaultValue: '2', description: 'How many Eid stalls (EC2) to open, 1-5')
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        // AWS keys come from the Jenkins credential store, masked in the log
+        AWS_ACCESS_KEY_ID     = credentials('aws-access-key-id')
+        AWS_SECRET_ACCESS_KEY = credentials('aws-secret-access-key')
+        AWS_DEFAULT_REGION    = 'ap-south-1'
+    }
+
+    stages {
+        stage('AWS + state backend') {
+            steps {
+                sh 'bash scripts/linux/aws-emulator.sh'
+            }
+        }
+
+        stage('terraform fmt') {
+            steps {
+                sh 'bash scripts/linux/tf.sh fmt -check -recursive -diff'
+            }
+        }
+
+        stage('terraform init') {
+            steps {
+                sh 'bash scripts/linux/tf.sh init -input=false -no-color'
+            }
+        }
+
+        stage('terraform validate') {
+            steps {
+                sh 'bash scripts/linux/tf.sh validate -no-color'
+            }
+        }
+
+        stage('terraform plan') {
+            steps {
+                sh '''
+                    bash scripts/linux/tf.sh plan -input=false -no-color -var "stall_count=${STALLS:-2}" -out=tfplan
+                    bash scripts/linux/tf.sh show -no-color tfplan > terraform/plan.txt
+                '''
+                archiveArtifacts artifacts: 'terraform/plan.txt'
+            }
+        }
+
+        stage('Approval') {
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "Open ${params.STALLS} Eid Rush stall(s)? Review the plan above (or plan.txt).",
+                          ok: 'Apply'
+                }
+            }
+        }
+
+        stage('terraform apply') {
+            steps {
+                sh '''
+                    bash scripts/linux/tf.sh apply -input=false -no-color tfplan
+                    bash scripts/linux/tf.sh output -no-color
+                '''
+            }
+        }
+
+        stage('Verify in AWS') {
+            steps {
+                sh '''
+                    echo "== Running EC2 instances tagged Owner=jubayerdevops =="
+                    bash scripts/linux/aws.sh ec2 describe-instances \
+                      --filters Name=tag:Owner,Values=jubayerdevops Name=instance-state-name,Values=pending,running \
+                      --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key=='Name']|[0].Value]" \
+                      --output table
+                    echo "== Remote state in S3 =="
+                    bash scripts/linux/aws.sh s3 ls s3://fuchka-express-tfstate --recursive
+                    echo "== State lock table (DynamoDB) =="
+                    bash scripts/linux/aws.sh dynamodb scan --table-name fuchka-express-tf-locks \
+                      --query "Items[].LockID.S" --output table
+                '''
+            }
+        }
+    }
+}

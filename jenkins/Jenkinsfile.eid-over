@@ -1,0 +1,87 @@
+// Mission 5: Eid is over - close every Eid Rush stall (terraform destroy).
+// Guard rail: nothing happens unless CONFIRM is exactly "destroy".
+pipeline {
+    agent { label 'linux' }
+
+    parameters {
+        string(name: 'CONFIRM', defaultValue: '', description: 'Type exactly: destroy')
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        AWS_ACCESS_KEY_ID     = credentials('aws-access-key-id')
+        AWS_SECRET_ACCESS_KEY = credentials('aws-secret-access-key')
+        AWS_DEFAULT_REGION    = 'ap-south-1'
+    }
+
+    stages {
+        stage('Safety check') {
+            steps {
+                script {
+                    if (params.CONFIRM != 'destroy') {
+                        error("Refusing to destroy: CONFIRM is '${params.CONFIRM}', it must be exactly 'destroy'")
+                    }
+                }
+                echo 'CONFIRM=destroy received - closing the Eid stalls'
+            }
+        }
+
+        stage('terraform init') {
+            steps {
+                sh '''
+                    bash scripts/linux/aws-emulator.sh
+                    bash scripts/linux/tf.sh init -input=false -no-color
+                '''
+            }
+        }
+
+        stage('Show what will be destroyed') {
+            steps {
+                sh '''
+                    echo "== Resources in state =="
+                    bash scripts/linux/tf.sh state list
+                    bash scripts/linux/tf.sh plan -destroy -input=false -no-color -out=destroy.tfplan
+                '''
+            }
+        }
+
+        stage('terraform destroy') {
+            steps {
+                sh 'bash scripts/linux/tf.sh apply -input=false -no-color destroy.tfplan'
+            }
+        }
+
+        stage('Proof: nothing left') {
+            steps {
+                sh '''
+                    whoami && hostname && date
+                    echo "== Terraform state (must be empty) =="
+                    LEFT_STATE=$(bash scripts/linux/tf.sh state list | wc -l)
+                    echo "resources in state: $LEFT_STATE"
+
+                    echo "== EC2 instances tagged Owner=jubayerdevops that are still alive (must be 0) =="
+                    ALIVE=$(bash scripts/linux/aws.sh ec2 describe-instances \
+                      --filters Name=tag:Owner,Values=jubayerdevops Name=instance-state-name,Values=pending,running,stopping,stopped \
+                      --query "length(Reservations[].Instances[])" --output text)
+                    echo "alive instances: $ALIVE"
+
+                    echo "== All instances ever created by Eid Rush (terminated is fine) =="
+                    bash scripts/linux/aws.sh ec2 describe-instances \
+                      --filters Name=tag:Owner,Values=jubayerdevops \
+                      --query "Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key=='Name']|[0].Value]" \
+                      --output table
+
+                    if [ "$LEFT_STATE" -ne 0 ] || [ "$ALIVE" -ne 0 ]; then
+                      echo "NOT CLEAN: something is still running and costing money"; exit 1
+                    fi
+                    echo "EID IS OVER: all stalls closed, nothing left running"
+                '''
+            }
+        }
+    }
+}

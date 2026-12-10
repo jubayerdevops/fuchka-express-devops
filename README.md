@@ -11,10 +11,10 @@
 | 2 | Morning Report | 10 | ✅ Done |
 | 3 | Two Kitchens | 10 | ✅ Done |
 | 4 | Open the Shop | 20 | ✅ Done |
-| 5 | Eid Rush | 15 | ⏳ |
+| 5 | Eid Rush | 15 | 🔄 In progress |
 | 6 | The Night Watchman | 15 | ✅ Done |
-| 7 | Chaos Night | 10 | ⏳ |
-| 8 | Postmortem | 10 | ⏳ |
+| 7 | Chaos Night | 10 | ✅ Done |
+| 8 | Postmortem | 10 | ✅ Done |
 
 ## 🗺️ Lab Setup
 
@@ -647,7 +647,47 @@ Finally, `git revert --no-edit HEAD` and push: the webhook built the fixed versi
 | Automatic rollback when the health check fails | S5 |
 
 ## Mission 5: Eid Rush 🌙
-_In progress_
+
+**Goal:** on Eid the crowd doubles, so Jenkins **opens extra stalls (EC2 servers) with Terraform**, with a human approval before anything is created. When Eid is over, a second pipeline **destroys everything**, but only after an explicit `CONFIRM=destroy`.
+
+> **No AWS account available** (console access lost, CLI key invalid). Instead of skipping the mission I run an **AWS emulator, [moto](https://github.com/getmoto/moto)**, in Docker on the shop VM at `http://192.168.56.10:4566`. It speaks the real AWS APIs (EC2, S3, DynamoDB). The Terraform code is **normal AWS code**: set `aws_endpoint = ""` and remove the `endpoints` block from the backend, and the same code runs against real AWS. The only thing emulated is the cloud, not the workflow.
+
+### 5.1 Files
+
+| File | Role |
+|---|---|
+| [`terraform/versions.tf`](terraform/versions.tf) | AWS provider `~> 5.0` + **S3 backend** (state in bucket `fuchka-express-tfstate`) with **DynamoDB locking** (table `fuchka-express-tf-locks`) |
+| [`terraform/main.tf`](terraform/main.tf) | Security group (80 for customers, 22 from the lab only, 10050 from Zabbix) + `count = var.stall_count` EC2 instances. `default_tags` puts **`Owner = jubayerdevops`** on everything |
+| [`terraform/user_data.sh.tftpl`](terraform/user_data.sh.tftpl) | First-boot script: installs **Zabbix Agent 2** with `HostMetadata=fuchka-linux`, so new stalls auto-register in the Night Watchman (Mission 6) |
+| [`terraform/variables.tf`](terraform/variables.tf), [`outputs.tf`](terraform/outputs.tf) | Inputs, with validation of 1–5 stalls; outputs for instance IDs and IPs |
+| [`scripts/linux/tf.sh`](scripts/linux/tf.sh) | Runs `hashicorp/terraform:1.9.8` in Docker as the agent user, so nothing needs installing on the agent |
+| [`scripts/linux/aws.sh`](scripts/linux/aws.sh) | The AWS CLI in Docker, pointed at the emulator |
+| [`scripts/linux/aws-emulator.sh`](scripts/linux/aws-emulator.sh) | Starts moto if needed and creates the state bucket (versioned) + lock table. Idempotent |
+| [`jenkins/Jenkinsfile.eid-rush`](jenkins/Jenkinsfile.eid-rush) | fmt → init → validate → plan → **input approval** → apply → verify |
+| [`jenkins/Jenkinsfile.eid-over`](jenkins/Jenkinsfile.eid-over) | Safety check `CONFIRM == 'destroy'` → init → show → destroy → **proof that nothing is left** |
+
+**Why remote state + locking?**
+- `eid-rush` and `eid-over` are **different jobs with different workspaces**. A local `terraform.tfstate` would sit in the first job's workspace, and `eid-over` wouldn't know what exists.
+- With the state in S3, both jobs see the same truth.
+- The DynamoDB lock stops two runs from changing the infrastructure at the same time.
+
+**AWS credentials** live in two Jenkins credentials, `aws-access-key-id` and `aws-secret-access-key` (Secret text). They're loaded with `credentials()` in the `environment {}` block and are `****` in the log. No keys in the repo, and `*.tfstate`, `*.tfvars` and `tfplan` are git-ignored.
+
+### 5.2 Tested locally before pushing
+
+I ran moto locally (`pip install "moto[server]"`) with Terraform 1.9.8: fmt ✔ → init (S3 + DynamoDB) ✔ → validate ✔ → plan → apply: **3 added** (SG + 2 stalls tagged `Owner=jubayerdevops`, state object `eid-rush/terraform.tfstate` in S3) → destroy: **3 destroyed**, `state list` empty, **0 alive instances**.
+
+Bug found by that test: AWS rejects `>` in security group rule descriptions (`"Zabbix server -> agent"` failed at plan). It became `"Zabbix server to agent"`.
+
+### 5.3 Run it
+
+1. Jenkins credentials (Secret text): `aws-access-key-id` and `aws-secret-access-key`. For the emulator any value works; for real AWS use an IAM user's keys.
+2. Job `eid-rush`, Pipeline from SCM, Script Path `jenkins/Jenkinsfile.eid-rush` → **Build with Parameters** (STALLS=2) → review the plan → click **Apply** at the approval step.
+3. Job `eid-over`, Script Path `jenkins/Jenkinsfile.eid-over` → Build with `CONFIRM=destroy`.
+
+S6_PLACEHOLDER
+
+S7_PLACEHOLDER
 
 ## Mission 6: The Night Watchman 🔦
 
@@ -791,7 +831,167 @@ During the outage the dashboard shows it all at once:
 | War Room dashboard | S9 |
 
 ## Mission 7: Chaos Night 🐒
-_In progress_
+
+**Goal:** break the shop on purpose, let the monitoring catch it, fix it, and **measure** how fast:
+- **MTTD (Mean Time To Detect):** chaos started → Zabbix problem opened.
+- **MTTR (Mean Time To Recover):** chaos started → Zabbix problem resolved, i.e. the service is back.
+
+### 7.1 Files
+
+| File | Role |
+|---|---|
+| [`jenkins/Jenkinsfile.chaos-monkey`](jenkins/Jenkinsfile.chaos-monkey) | Parameter `CHAOS`, stages Pre-flight → Unleash the monkey → Verify the shop, `post { always }` safety net |
+| [`scripts/linux/chaos_monkey.py`](scripts/linux/chaos_monkey.py) | Injects chaos, polls the **Zabbix API** every 5 s, heals, computes MTTD/MTTR, writes `chaos-report.md` |
+
+| `CHAOS` | What it breaks | Zabbix trigger that should catch it |
+|---|---|---|
+| `stop-backend` | `docker stop tea-adda-backend-1` | Tea Adda backend DOWN (web scenario, 30 s) |
+| `cpu-stress` | `nice -n 19 stress-ng --cpu 0 --cpu-load 95` | Linux: High CPU utilization (> 80 % for 5 min) |
+| `fill-disk` | `fallocate` fills `/` to 88 % | FS [/]: Space is critically low (> 85 %) |
+
+**Design choices:**
+- **Times come from Zabbix itself** (`problem.get`: `clock` = detected, `r_clock` = resolved), not from guesses. The API is called with a **Zabbix API token**, kept in the Jenkins credential `zabbix-api-token` (Secret text) and masked in the log.
+- **Pre-flight refuses** to start if the same problem is already open. Chaos needs a healthy baseline, or the numbers are meaningless.
+- `HEAL_DELAY` (default 30 s) simulates the on-call engineer: the Telegram alert arrives → they react → they fix it.
+- **Safety net:** `post { always }` restarts the backend, kills stress-ng and deletes the fill file, so a crashed pipeline can never leave the shop broken.
+- `stress-ng` runs with `nice -n 19` and `--cpu-load 95`. In Mission 2, a plain `stress-ng --cpu 4` **froze the whole VM**.
+
+### 7.2 Run it
+
+1. Zabbix → *Users → API tokens → Create* (`jenkins-chaos`, user Admin), then a Jenkins credential `zabbix-api-token`.
+2. Create the job `chaos-monkey` → Pipeline from SCM → Script Path `jenkins/Jenkinsfile.chaos-monkey`.
+3. The first build fails with `usage: ...` because `CHAOS` is empty. A job learns its parameters on its **first run**, which is normal.
+4. **Build with Parameters** → `CHAOS=stop-backend`.
+
+### 7.3 Result (S10)
+
+| Step | Time (Dhaka) |
+|---|---|
+| Chaos injected (`docker stop`) | 10:17:34 |
+| Zabbix problem started, Telegram alert | 10:18:01 |
+| Fix applied (`docker start`) | 10:18:35 |
+| Zabbix problem resolved, Telegram "Resolved in 1m 0s" | 10:19:01 |
+
+| Metric | Value |
+|---|---|
+| **MTTD** | **27 s** |
+| **MTTR** | **87 s** (including 30 s simulated reaction time) |
+
+![S10](screenshots/S10-chaos-mttd-mttr.png)
+
+![S10b](screenshots/S10b-chaos-telegram.png)
+
+**Why 27 s and not instant?** The web scenario runs every **30 s**, so the detection time is somewhere between 0 and 30 s plus a few seconds of processing. In the Mission 6 test it was 9 s; here it was 27 s, which is just where in the 30 s cycle the failure landed. To detect faster, check more often, at the cost of more load.
+
+**Why the CPU and disk scenarios are slower:** their template triggers use `min(...,5m)`, so the condition must hold for **5 minutes**. That gives an MTTD of about 5–6 minutes, on purpose, so a short spike doesn't page anyone at 3 AM. There is always a **trade-off between fast detection and alert fatigue**.
 
 ## Mission 8: Postmortem 📝
-_In progress_
+
+### 8.1 Architecture
+
+```mermaid
+flowchart LR
+    dev[Jubayer<br/>git push] --> gh[GitHub<br/>fuchka-express-devops]
+    gh -- webhook --> cf[Cloudflare<br/>quick tunnel]
+    cf --> jc
+
+    subgraph VM["Ubuntu VM: jubayer-shop (192.168.56.10)"]
+        jc[Jenkins controller :8080]
+        shop[shop agent<br/>label linux]
+        subgraph app["Tea Adda (Docker Compose)"]
+            fe[React + nginx :8088] --> be[Django + gunicorn :8000] --> db[(Postgres 16)]
+        end
+        subgraph zbx["Zabbix 7.0 (Docker Compose)"]
+            zs[zabbix-server :10051]
+            zw[zabbix-web :8090]
+        end
+        za1[zabbix-agent2]
+    end
+
+    subgraph WIN["Windows 11: accounts-pc"]
+        acc[accounts-pc agent<br/>label windows]
+        za2[zabbix-agent2]
+        jw[Jenkins MSI :8081]
+    end
+
+    jc -- SSH --> shop
+    acc -- WebSocket --> jc
+    jc -- push images --> hub[Docker Hub<br/>jubayer254/tea-adda-*]
+    hub -- pull --> app
+    shop -- deploy.sh over SSH --> app
+    za1 --> zs
+    za2 --> zs
+    zs -- web checks --> fe
+    zs -- web checks --> jc
+    zs -- alerts --> tg[Telegram bot<br/>Fuchka Night Watchman]
+    jc -. chaos-monkey: Zabbix API .-> zw
+```
+
+### 8.2 Incident postmortem: "The shop was closed for 5 hours"
+
+| | |
+|---|---|
+| **Date** | 2026-12-10 |
+| **Severity** | High: customers could not load the menu (`/api/info/` returned 502) |
+| **Duration** | 04:39 → 10:09 (Dhaka), about **5 h 30 min** |
+| **Detected by** | Zabbix web scenario *Tea Adda health* → trigger **Tea Adda backend DOWN** → Telegram |
+| **MTTD** | about **9 s** |
+| **MTTR** | about **5 h 30 min** |
+
+**Timeline (Dhaka time):**
+
+| Time | Event |
+|---|---|
+| 04:38:52 | I ran `docker stop tea-adda-backend-1` for the Mission 6 alert test (S8) |
+| 04:39:01 | Zabbix opened *Tea Adda backend DOWN* (High) and sent a Telegram alert |
+| 04:39 → 10:0x | I moved on to building the dashboard and **forgot to start the backend**. The alert stayed open and the War Room showed `Tea Adda health = 1` the whole time |
+| 10:0x | While taking the S9 screenshot I saw the incident duration was **5h 10m+** |
+| ~10:09 | `docker start tea-adda-backend-1`; Zabbix resolved the problem and Telegram said *"Resolved in 5h 37m"* |
+
+**Root cause:** a manual test step (stop the backend) had no matching undo step, and nothing *forced* the undo. A test that leaves production broken is an incident.
+
+**What went well:**
+- Detection was nearly instant (9 s), and the alert reached my phone.
+- The problem stayed visible on the dashboard until it was fixed: no silent failure.
+
+**What went wrong:**
+- The alert was **acknowledged by nobody** and **escalated to nobody**. One Telegram message at 04:39, then silence.
+- The same Telegram chat was full of **noise** from Windows services (Google Updater, Brave, AMD) and Wi-Fi speed changes. The important alert drowned among unimportant ones: **alert fatigue**.
+
+**Action items (and what I already did):**
+
+| # | Action | Status |
+|---|---|---|
+| 1 | Run chaos tests only through the `chaos-monkey` pipeline, whose `post { always }` **always heals**, even when the build crashes | ✅ Done (Mission 7) |
+| 2 | Pre-flight in chaos-monkey refuses to start while the same problem is still open | ✅ Done |
+| 3 | Add **escalation** to the Zabbix action: if not acknowledged within 15 min, send again (operation step 2, 15 m) | ⏳ To do |
+| 4 | Filter noise: send to Telegram only severity ≥ Warning, and disable Windows service triggers for desktop apps such as updaters | ⏳ To do |
+| 5 | Add **automatic remediation** for the backend: `restart: unless-stopped` covers crashes, but not a manual `docker stop`. A Zabbix action could run `docker start` | 💡 Idea |
+
+### 8.3 Other incidents during the build (short)
+
+| Problem | Root cause | Fix / lesson |
+|---|---|---|
+| VM froze during the Mission 2 stress test | `stress-ng --cpu 4` on 4 vCPUs starved everything | Use `nice -n 19` and `--cpu-load` |
+| Push to Docker Hub: `unauthorized` | Wrong token in the Jenkins credential | Test with `docker login` at the hidden prompt, then paste the same token |
+| The "broken" commit didn't break anything | The PowerShell `-replace` didn't change the file; the commit held only the README | Always run `git show --stat HEAD` before pushing |
+| The Zabbix Windows agent install did nothing | Not an Administrator → MSI Error 1925, silent with `/qn` | Read the `/l*v` log |
+| No Telegram alerts | The action ships **disabled**, and no media was saved on the user | *Reports → Action log* shows the real reason |
+| Secrets pasted in chat or screenshots (Docker token, bot token) | Copying in a hurry | Revoke and regenerate; secrets live only in Jenkins and Zabbix |
+
+### 8.4 What I learned
+
+| Topic | What I learned |
+|---|---|
+| Jenkins controller + agents | The controller only schedules. Work runs on agents chosen by **label**. SSH agents are pulled by the controller; inbound (WebSocket) agents connect from behind NAT |
+| Pipeline as Code | The Jenkinsfile lives in Git, so the pipeline has history, review and rollback like any code |
+| `returnStatus` + `unstable()` | A pipeline can be green, yellow or red. Not every problem should fail the build |
+| Parallel stages | Linux and Windows kitchens run at the same time; `post` in each stage tells *which* one failed |
+| Image tag = git SHA | Every running version maps to an exact commit, and rollback is just "run the old tag" |
+| Health check + automatic rollback | Deploying is not done until the app *answers*. A failed check automatically restores the last good version |
+| Secrets | Credentials only in Jenkins and Zabbix, passed via `withCredentials`/stdin and masked in logs. Never in Git, chat or screenshots |
+| Webhooks | Push-based triggers beat polling. Private servers need a tunnel to be reachable |
+| Zabbix | Agents + auto-registration + templates + macros give a lot of monitoring for very little config. Web scenarios test the app as a user does |
+| Alerting | Detection (MTTD) is cheap; **recovery (MTTR) needs a human or automation**. Too many alerts are as bad as none |
+| Chaos engineering | Break things on purpose, in a controlled way, with an automatic undo, and *measure* the result |
+| Debugging | Read the log the tool already writes (MSI log, Zabbix Action log, Jenkins console) before guessing |

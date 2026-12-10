@@ -45,3 +45,5 @@ last_good_tag
 *.sqlite3
 __pycache__/
 *.pyc
+*.tfplan
+terraform/plan.txt
